@@ -1,0 +1,28 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Secrets & Environment
+.env
+.env.*
+secrets.h
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+
+# Arduino / ESP32 / C++
+*.bin
+*.elf
+*.map
+*.o
+*.a
+.pio/
+build/
