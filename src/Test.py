@@ -39,12 +39,16 @@ try:
         PREVIEW_HTTP_PORT,
         SERVO_STATIC_IP,
         EyeContactTracker,
+        classify_response_emotion,
     )
 except ImportError:
     EyeContactTracker = None  # type: ignore[assignment]
     CAMERA_STREAM_URL = ""
     SERVO_STATIC_IP = ""
     PREVIEW_HTTP_PORT = 8080
+
+    def classify_response_emotion(text: str) -> str:
+        return "auto"
 
 _EYE_TRACKER: EyeContactTracker | None = None
 
@@ -1126,7 +1130,19 @@ def handle_user_message(api_key: str, state: dict, user_text: str) -> str | None
         ThreadPoolExecutor(max_workers=2) if speak_enabled else None
     )
 
+    accumulated_sentences: list[str] = []
+    active_emotion = ""
+
+    def _update_emotion(text_chunk: str) -> None:
+        nonlocal active_emotion
+        emotion = classify_response_emotion(text_chunk)
+        if emotion != active_emotion:
+            active_emotion = emotion
+            _tracker_notify("set_response_emotion", emotion)
+
     def _enqueue_sentence(sentence: str) -> None:
+        accumulated_sentences.append(sentence)
+        _update_emotion(" ".join(accumulated_sentences))
         if pool is not None:
             futures.append(pool.submit(_synthesize_segment, sentence, voice_id, fast_local))
 
@@ -1135,9 +1151,10 @@ def handle_user_message(api_key: str, state: dict, user_text: str) -> str | None
             api_key,
             state["model"],
             state["messages"],
-            on_sentence=_enqueue_sentence if speak_enabled else None,
+            on_sentence=_enqueue_sentence,
         )
         if reply:
+            _update_emotion(reply)
             state["messages"].append({"role": "assistant", "content": reply})
             for fut in futures:
                 if interrupted_key is not None:

@@ -20,6 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import math
 import os
 from pathlib import Path
+import re
 import socket
 import sys
 import threading
@@ -76,6 +77,106 @@ TRACK_MATCH_MAX_DIST = 0.18     # Max normalized centroid distance across frames
 TRACK_EXPIRE_SECONDS = 1.5
 LOCKED_LOST_TIMEOUT_SECONDS = 4.0
 
+SMILE_THRESHOLD = 0.42          # Average mouthSmileLeft/Right score to detect a smile
+SMILE_MIN_FRAMES = 2            # Require 2 consecutive frames to avoid flicker
+SMILE_HOLD_SECONDS = 3.0        # Keep OLED smiling for 3 seconds
+SMILE_COOLDOWN_SECONDS = 4.5    # Wait before triggering another smile
+
+_LOVE_WORDS = (
+    "love", "adore", "sweetheart", "heart", "hug", "kiss", "miss you",
+    "care about you", "crush", "dear", "lovely", "affection", "<3",
+)
+_HAPPY_WORDS = (
+    "happy", "glad", "great", "awesome", "wonderful", "fantastic", "yay",
+    "haha", "hehe", "lol", "lmao", "congrats", "congratulations", "fun",
+    "excited", "exciting", "delighted", "cheerful", "smile", "laugh",
+    "brilliant", "nice", "cool", "pleasure", "welcome", "good news", "hurray",
+)
+_SAD_WORDS = (
+    "sorry", "sad", "unfortunately", "apologize", "apologies", "hurt",
+    "lonely", "tough", "hard day", "tired", "exhausted", "cry", "crying",
+    "awful", "terrible", "regret", "disappointed", "heartbroken", "miss them",
+    "bad news", "painful", "upset", "depressed", "worried",
+)
+_WINK_WORDS = (
+    "kidding", "just joking", "joke", "wink", "secret", "tease", "teasing",
+    "cheeky", "sly", "bet you", "you know it", "naughty", "hehehe",
+)
+_SURPRISED_WORDS = (
+    "whoa", "wow", "omg", "oh my", "no way", "seriously", "unbelievable",
+    "incredible", "shocked", "shocking", "amazing", "wait what", "mind blown",
+    "astonishing", "woah",
+)
+_ANGRY_WORDS = (
+    "angry", "mad", "furious", "annoying", "annoyed", "frustrated",
+    "frustrating", "hate", "ugh", "ridiculous", "unfair", "outrageous",
+)
+
+
+def classify_response_emotion(text: str) -> str:
+    """Classify LLM response text into an eye mood: love/happy/sad/wink/surprised/angry/auto."""
+    lower = text.lower().strip()
+    if not lower:
+        return "auto"
+
+    # Emoji & emoticon cues
+    if any(tok in text for tok in ("❤️", "💕", "💖", "😍", "🥰", "😘", "<3")):
+        return "love"
+    if any(tok in text for tok in ("😉", "😜", ";)", ";-)")):
+        return "wink"
+    if any(tok in text for tok in ("😢", "😭", "😔", "😞", "💔", ":(")):
+        return "sad"
+    if any(tok in text for tok in ("😮", "😲", "🤯", "😱")):
+        return "surprised"
+    if any(tok in text for tok in ("😠", "😡", "🤬")):
+        return "angry"
+    if any(tok in text for tok in ("😊", "😄", "😁", "🎉", "🥳", ":)", ":-)")):
+        return "happy"
+
+    scores: dict[str, float] = {
+        "love": 0.0,
+        "happy": 0.0,
+        "sad": 0.0,
+        "wink": 0.0,
+        "surprised": 0.0,
+        "angry": 0.0,
+    }
+
+    def _count_matches(words: tuple[str, ...]) -> float:
+        total = 0.0
+        for w in words:
+            if " " in w or w == "<3":
+                if w in lower:
+                    total += 1.5
+            elif re.search(rf"\b{re.escape(w)}\b", lower):
+                total += 1.0
+        return total
+
+    scores["love"] += _count_matches(_LOVE_WORDS)
+    scores["happy"] += _count_matches(_HAPPY_WORDS)
+    scores["sad"] += _count_matches(_SAD_WORDS)
+    scores["wink"] += _count_matches(_WINK_WORDS)
+    scores["surprised"] += _count_matches(_SURPRISED_WORDS)
+    scores["angry"] += _count_matches(_ANGRY_WORDS)
+
+    # Negation adjustment (e.g. "not happy" -> sad, "don't be sad" -> happy)
+    if re.search(r"\bnot (happy|good|great|glad)\b", lower):
+        scores["happy"] = max(0.0, scores["happy"] - 1.5)
+        scores["sad"] += 1.2
+    if re.search(r"\b(don't|do not|no need to) (worry|be sad|cry)\b", lower):
+        scores["sad"] = max(0.0, scores["sad"] - 1.5)
+        scores["happy"] += 1.0
+
+    # Upbeat exclamation boost if positive/neutral
+    excl = text.count("!")
+    if excl >= 2 and scores["sad"] == 0 and scores["angry"] == 0:
+        scores["happy"] += 0.6
+
+    best_mood = max(scores, key=lambda k: scores[k])
+    if scores[best_mood] < 0.9:
+        return "auto"
+    return best_mood
+
 
 def ensure_face_landmarker_model(model_path: Path = MODEL_PATH) -> Path:
     """Download the official MediaPipe FaceLandmarker model if missing."""
@@ -106,6 +207,8 @@ class FaceObservation:
     nose_yaw_ratio: float
     mouth_value: float
     jaw_open: float
+    smile_score: float = 0.0
+    smiling: bool = False
 
 
 @dataclass
@@ -193,12 +296,19 @@ def extract_face_observations(result: mp_vision.FaceLandmarkerResult) -> list[Fa
         mar = mouth_h / max(mouth_w, 1e-4)
 
         jaw_open = 0.0
+        smile_left = 0.0
+        smile_right = 0.0
         if result.face_blendshapes and idx < len(result.face_blendshapes):
             for cat in result.face_blendshapes[idx]:
                 if cat.category_name == "jawOpen":
                     jaw_open = float(cat.score)
-                    break
+                elif cat.category_name == "mouthSmileLeft":
+                    smile_left = float(cat.score)
+                elif cat.category_name == "mouthSmileRight":
+                    smile_right = float(cat.score)
 
+        smile_score = 0.5 * (smile_left + smile_right)
+        smiling = smile_score >= SMILE_THRESHOLD and eye_span >= 0.03
         mouth_value = 0.65 * mar + 0.35 * jaw_open
         observations.append(
             FaceObservation(
@@ -213,6 +323,8 @@ def extract_face_observations(result: mp_vision.FaceLandmarkerResult) -> list[Fa
                 nose_yaw_ratio=nose_yaw_ratio,
                 mouth_value=mouth_value,
                 jaw_open=jaw_open,
+                smile_score=smile_score,
+                smiling=smiling,
             )
         )
 
@@ -352,6 +464,10 @@ class ServoLinkServer:
         self._last_sent_angle = SERVO_CENTER_DEG
         self._last_sent_at = time.monotonic()
         self._broadcast("CENTER")
+
+    def send_mood(self, mood: str) -> None:
+        clean = mood.strip().upper() or "AUTO"
+        self._broadcast(f"MOOD:{clean}")
 
     def _broadcast(self, line: str) -> None:
         payload = (line + "\n").encode("ascii")
@@ -608,9 +724,13 @@ class EyeContactTracker:
         self._state_lock = threading.Lock()
         self._mic_speaking = False
         self._awaiting_response = False
+        self._response_emotion_active = False
         self._locked_person_id: int | None = None
         self._locked_last_seen_at = 0.0
         self._current_angle = SERVO_CENTER_DEG
+        self._smile_streak = 0
+        self._smile_active_until = 0.0
+        self._smile_cooldown_until = 0.0
 
         self._stream = LatestFrameStream(camera_source)
         self._servo = ServoLinkServer(
@@ -686,8 +806,17 @@ class EyeContactTracker:
                     self._current_angle = SERVO_CENTER_DEG
                 self._servo.send_center()
 
+    def set_response_emotion(self, mood: str) -> None:
+        """Send an expressive eye mood to the ESP32 OLED while responding."""
+        with self._state_lock:
+            self._response_emotion_active = mood.strip().lower() not in ("", "auto", "clear")
+        self._servo.send_mood(mood)
+
     def on_response_finished(self) -> None:
         """Called once the robot finishes playing its spoken answer."""
+        with self._state_lock:
+            self._response_emotion_active = False
+        self._servo.send_mood("auto")
         self.release_lock()
 
     def release_lock(self) -> None:
@@ -697,8 +826,11 @@ class EyeContactTracker:
             self._locked_person_id = None
             self._mic_speaking = False
             self._awaiting_response = False
+            self._response_emotion_active = False
+            self._smile_active_until = 0.0
             if self.return_to_center_on_release:
                 self._current_angle = SERVO_CENTER_DEG
+        self._servo.send_mood("auto")
         self._servo.send_lock(False)
         if self.return_to_center_on_release:
             self._servo.send_center()
@@ -719,10 +851,47 @@ class EyeContactTracker:
 
     # --- Core Vision & Tracking Step (also callable in unit tests) -----------
 
+    def _update_smile_state(self, observations: list[FaceObservation], now: float) -> None:
+        """Smile the OLED for SMILE_HOLD_SECONDS when a user smiles at the camera."""
+        someone_smiling = any(obs.smiling for obs in observations)
+
+        with self._state_lock:
+            if self._response_emotion_active:
+                return
+
+            if self._smile_active_until > 0.0:
+                if now >= self._smile_active_until:
+                    self._smile_active_until = 0.0
+                    self._smile_cooldown_until = now + SMILE_COOLDOWN_SECONDS
+                    should_reset = True
+                else:
+                    should_reset = False
+                should_trigger = False
+            else:
+                should_reset = False
+                if someone_smiling and now >= self._smile_cooldown_until:
+                    self._smile_streak += 1
+                    if self._smile_streak >= SMILE_MIN_FRAMES:
+                        self._smile_streak = 0
+                        self._smile_active_until = now + SMILE_HOLD_SECONDS
+                        should_trigger = True
+                    else:
+                        should_trigger = False
+                else:
+                    self._smile_streak = 0
+                    should_trigger = False
+
+        if should_trigger:
+            self._servo.send_mood("happy")
+            print("\n[EyeContact] Smile detected — OLED smiling!")
+        elif should_reset:
+            self._servo.send_mood("auto")
+
     def process_observations(
         self, observations: list[FaceObservation], now: float
     ) -> tuple[int | None, float]:
         """Update tracked people, lock state, and desired servo angle."""
+        self._update_smile_state(observations, now)
         people = self._tracker.update(observations, now)
 
         with self._state_lock:
@@ -912,22 +1081,23 @@ class EyeContactTracker:
             looking = person.obs.looking_at_camera
             lips = person.is_lip_moving(now)
             speak_txt = "SPEAK" if lips else "NOT SPEAK"
+            smile_suffix = " | SMILE" if person.obs.smiling else ""
 
             if tid == locked_id:
                 color = (0, 220, 0)
-                tag = f"#{tid} {speak_txt} [LOCKED]"
+                tag = f"#{tid} {speak_txt} [LOCKED]{smile_suffix}"
             elif lips and looking:
                 color = (0, 215, 255)
-                tag = f"#{tid} {speak_txt} (LOOKING)"
+                tag = f"#{tid} {speak_txt} (LOOKING){smile_suffix}"
             elif lips:
                 color = (0, 165, 255)
-                tag = f"#{tid} {speak_txt}"
+                tag = f"#{tid} {speak_txt}{smile_suffix}"
             elif looking:
                 color = (255, 190, 0)
-                tag = f"#{tid} {speak_txt} (LOOKING)"
+                tag = f"#{tid} {speak_txt} (LOOKING){smile_suffix}"
             else:
                 color = (60, 60, 235)
-                tag = f"#{tid} {speak_txt}"
+                tag = f"#{tid} {speak_txt}{smile_suffix}"
 
             cv2.rectangle(out, (px1, py1), (px2, py2), color, 2)
             label = f"{tag}"
@@ -947,9 +1117,10 @@ class EyeContactTracker:
 
         with self._state_lock:
             mic_txt = "SPEAKING" if self._mic_speaking else "IDLE"
+            smiling_oled = now < self._smile_active_until
         hud = (
             f"Mic:{mic_txt} | {'LOCKED #' + str(locked_id) if locked_id else 'SEARCHING'} | "
-            f"Servo:{angle:.1f}deg | TCP:{self._servo.tcp_client_count()}"
+            f"Servo:{angle:.1f}deg | {'SMILE' if smiling_oled else 'NORMAL'}"
         )
         cv2.rectangle(out, (0, 0), (w, 30), (15, 23, 42), -1)
         cv2.putText(out, hud, (8, 21), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (248, 250, 252), 1)
