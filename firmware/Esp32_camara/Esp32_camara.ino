@@ -9,41 +9,48 @@
 #include "esp_jpeg_enc.h"
 
 // ---------------------------------------------------------------------------
-// WiFi Credentials (create secrets.h from secrets.example.h, or edit below)
+// WiFi Credentials
 // ---------------------------------------------------------------------------
-#if __has_include("secrets.h")
-#include "secrets.h"
-#else
-const char *WIFI_SSID = "YOUR_WIFI_SSID";
-const char *WIFI_PASS = "YOUR_WIFI_PASSWORD";
-#endif
+const char *WIFI_SSID = "Asus H";
+const char *WIFI_PASS = "12345678";
+
+// ---------------------------------------------------------------------------
+// Static IP Configuration (match your Wi-Fi / hotspot subnet)
+// ---------------------------------------------------------------------------
+const IPAddress CAM_STATIC_IP(192, 168, 111, 201);
+const IPAddress WIFI_GATEWAY(192, 168, 111, 53);
+const IPAddress WIFI_SUBNET(255, 255, 255, 0);
+const IPAddress WIFI_DNS1(192, 168, 111, 53);
+const IPAddress WIFI_DNS2(8, 8, 8, 8);
 
 // ---------------------------------------------------------------------------
 // Camera Pin Map: ESP32-S3-WROOM CAM / ESP32-S3-EYE (CH343 USB-UART boards)
 // ---------------------------------------------------------------------------
-#define PWDN_GPIO_NUM   -1
-#define RESET_GPIO_NUM  -1
-#define XCLK_GPIO_NUM   15
-#define SIOD_GPIO_NUM    4
-#define SIOC_GPIO_NUM    5
+#define PWDN_GPIO_NUM -1
+#define RESET_GPIO_NUM -1
+#define XCLK_GPIO_NUM 15
+#define SIOD_GPIO_NUM 4
+#define SIOC_GPIO_NUM 5
 
-#define Y9_GPIO_NUM     16
-#define Y8_GPIO_NUM     17
-#define Y7_GPIO_NUM     18
-#define Y6_GPIO_NUM     12
-#define Y5_GPIO_NUM     10
-#define Y4_GPIO_NUM      8
-#define Y3_GPIO_NUM      9
-#define Y2_GPIO_NUM     11
+#define Y9_GPIO_NUM 16
+#define Y8_GPIO_NUM 17
+#define Y7_GPIO_NUM 18
+#define Y6_GPIO_NUM 12
+#define Y5_GPIO_NUM 10
+#define Y4_GPIO_NUM 8
+#define Y3_GPIO_NUM 9
+#define Y2_GPIO_NUM 11
 
-#define VSYNC_GPIO_NUM   6
-#define HREF_GPIO_NUM    7
-#define PCLK_GPIO_NUM   13
+#define VSYNC_GPIO_NUM 6
+#define HREF_GPIO_NUM 7
+#define PCLK_GPIO_NUM 13
 
 #define PART_BOUNDARY "123456789000000000000987654321"
-static const char *STREAM_CONTENT_TYPE = "multipart/x-mixed-replace;boundary=" PART_BOUNDARY;
+static const char *STREAM_CONTENT_TYPE =
+    "multipart/x-mixed-replace;boundary=" PART_BOUNDARY;
 static const char *STREAM_HEADER_FMT =
-    "\r\n--" PART_BOUNDARY "\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n";
+    "\r\n--" PART_BOUNDARY
+    "\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n";
 
 httpd_handle_t camera_httpd = NULL;
 httpd_handle_t stream_httpd = NULL;
@@ -57,7 +64,7 @@ static pixformat_t active_pixformat = PIXFORMAT_JPEG;
 static framesize_t active_framesize = FRAMESIZE_VGA;
 static uint8_t sw_jpeg_quality = 70;
 
-#define TARGET_STREAM_FPS 8
+#define TARGET_STREAM_FPS 12
 
 static jpeg_enc_handle_t jpeg_enc = NULL;
 static uint8_t *enc_in_aligned = NULL;
@@ -365,7 +372,8 @@ static bool ensureSoftwareEncoder(int width, int height, pixformat_t fmt) {
     if (enc_out_buf) {
       free(enc_out_buf);
     }
-    enc_out_buf = (uint8_t *)heap_caps_malloc(needed_out, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    enc_out_buf = (uint8_t *)heap_caps_malloc(needed_out, MALLOC_CAP_SPIRAM |
+                                                              MALLOC_CAP_8BIT);
     if (!enc_out_buf) {
       enc_out_buf = (uint8_t *)malloc(needed_out);
     }
@@ -375,8 +383,10 @@ static bool ensureSoftwareEncoder(int width, int height, pixformat_t fmt) {
   return (enc_in_aligned != NULL && enc_out_buf != NULL);
 }
 
-static bool encodeFrameToJpeg(camera_fb_t *fb, const uint8_t **out_ptr, size_t *out_len) {
-  if (!fb) return false;
+static bool encodeFrameToJpeg(camera_fb_t *fb, const uint8_t **out_ptr,
+                              size_t *out_len) {
+  if (!fb)
+    return false;
 
   if (fb->format == PIXFORMAT_JPEG) {
     *out_ptr = fb->buf;
@@ -394,14 +404,15 @@ static bool encodeFrameToJpeg(camera_fb_t *fb, const uint8_t **out_ptr, size_t *
 
   const uint8_t *src = fb->buf;
   if (((uintptr_t)src & 0x0F) != 0) {
-    if (fb->len > enc_in_aligned_cap) return false;
+    if (fb->len > enc_in_aligned_cap)
+      return false;
     memcpy(enc_in_aligned, src, fb->len);
     src = enc_in_aligned;
   }
 
   int jpeg_size = 0;
-  jpeg_error_t err = jpeg_enc_process(jpeg_enc, src, (int)fb->len,
-                                      enc_out_buf, (int)enc_out_buf_cap, &jpeg_size);
+  jpeg_error_t err = jpeg_enc_process(jpeg_enc, src, (int)fb->len, enc_out_buf,
+                                      (int)enc_out_buf_cap, &jpeg_size);
   if (err != JPEG_ERR_OK || jpeg_size <= 0) {
     return false;
   }
@@ -415,49 +426,70 @@ static camera_config_t makeBaseCameraConfig(pixformat_t fmt, framesize_t fs) {
   camera_config_t config;
   memset(&config, 0, sizeof(config));
   config.ledc_channel = LEDC_CHANNEL_0;
-  config.ledc_timer   = LEDC_TIMER_0;
-  config.pin_d0       = Y2_GPIO_NUM;
-  config.pin_d1       = Y3_GPIO_NUM;
-  config.pin_d2       = Y4_GPIO_NUM;
-  config.pin_d3       = Y5_GPIO_NUM;
-  config.pin_d4       = Y6_GPIO_NUM;
-  config.pin_d5       = Y7_GPIO_NUM;
-  config.pin_d6       = Y8_GPIO_NUM;
-  config.pin_d7       = Y9_GPIO_NUM;
-  config.pin_xclk     = XCLK_GPIO_NUM;
-  config.pin_pclk     = PCLK_GPIO_NUM;
-  config.pin_vsync    = VSYNC_GPIO_NUM;
-  config.pin_href     = HREF_GPIO_NUM;
+  config.ledc_timer = LEDC_TIMER_0;
+  config.pin_d0 = Y2_GPIO_NUM;
+  config.pin_d1 = Y3_GPIO_NUM;
+  config.pin_d2 = Y4_GPIO_NUM;
+  config.pin_d3 = Y5_GPIO_NUM;
+  config.pin_d4 = Y6_GPIO_NUM;
+  config.pin_d5 = Y7_GPIO_NUM;
+  config.pin_d6 = Y8_GPIO_NUM;
+  config.pin_d7 = Y9_GPIO_NUM;
+  config.pin_xclk = XCLK_GPIO_NUM;
+  config.pin_pclk = PCLK_GPIO_NUM;
+  config.pin_vsync = VSYNC_GPIO_NUM;
+  config.pin_href = HREF_GPIO_NUM;
   config.pin_sccb_sda = SIOD_GPIO_NUM;
   config.pin_sccb_scl = SIOC_GPIO_NUM;
-  config.pin_pwdn     = PWDN_GPIO_NUM;
-  config.pin_reset    = RESET_GPIO_NUM;
+  config.pin_pwdn = PWDN_GPIO_NUM;
+  config.pin_reset = RESET_GPIO_NUM;
   config.xclk_freq_hz = 20000000;
   config.pixel_format = fmt;
-  config.frame_size   = fs;
-  config.grab_mode    = CAMERA_GRAB_LATEST;
+  config.frame_size = fs;
+  config.grab_mode = CAMERA_GRAB_LATEST;
 
   if (psramFound()) {
     config.jpeg_quality = 12;
-    config.fb_count     = 2;
-    config.fb_location  = CAMERA_FB_IN_PSRAM;
+    config.fb_count = 2;
+    config.fb_location = CAMERA_FB_IN_PSRAM;
   } else {
     config.jpeg_quality = 14;
-    config.fb_count     = 1;
-    config.fb_location  = CAMERA_FB_IN_DRAM;
+    config.fb_count = 1;
+    config.fb_location = CAMERA_FB_IN_DRAM;
   }
   return config;
 }
 
 static void updateDimensionsFromFramesize(framesize_t fs) {
   switch (fs) {
-    case FRAMESIZE_QQVGA:   live_width = 160; live_height = 120; break;
-    case FRAMESIZE_240X240: live_width = 240; live_height = 240; break;
-    case FRAMESIZE_QVGA:    live_width = 320; live_height = 240; break;
-    case FRAMESIZE_CIF:     live_width = 400; live_height = 296; break;
-    case FRAMESIZE_HVGA:    live_width = 480; live_height = 320; break;
-    case FRAMESIZE_VGA:     live_width = 640; live_height = 480; break;
-    default:                live_width = 320; live_height = 240; break;
+  case FRAMESIZE_QQVGA:
+    live_width = 160;
+    live_height = 120;
+    break;
+  case FRAMESIZE_240X240:
+    live_width = 240;
+    live_height = 240;
+    break;
+  case FRAMESIZE_QVGA:
+    live_width = 320;
+    live_height = 240;
+    break;
+  case FRAMESIZE_CIF:
+    live_width = 400;
+    live_height = 296;
+    break;
+  case FRAMESIZE_HVGA:
+    live_width = 480;
+    live_height = 320;
+    break;
+  case FRAMESIZE_VGA:
+    live_width = 640;
+    live_height = 480;
+    break;
+  default:
+    live_width = 320;
+    live_height = 240;
+    break;
   }
 }
 
@@ -472,7 +504,8 @@ bool initCamera(framesize_t target_fs) {
     active_pixformat = PIXFORMAT_JPEG;
   } else if (err == ESP_ERR_NOT_SUPPORTED) {
     use_hw_jpeg = false;
-    Serial.println("Sensor lacks hardware JPEG; trying YUV422 + ESP32-S3 SIMD JPEG");
+    Serial.println(
+        "Sensor lacks hardware JPEG; trying YUV422 + ESP32-S3 SIMD JPEG");
     esp_camera_deinit();
 
     config = makeBaseCameraConfig(PIXFORMAT_YUV422, target_fs);
@@ -493,8 +526,9 @@ bool initCamera(framesize_t target_fs) {
 
   sensor_t *s = esp_camera_sensor_get();
   if (s) {
-    Serial.printf("Camera sensor detected: PID=0x%04X, pixformat=%d, framesize=%d\n",
-                  s->id.PID, (int)s->pixformat, (int)target_fs);
+    Serial.printf(
+        "Camera sensor detected: PID=0x%04X, pixformat=%d, framesize=%d\n",
+        s->id.PID, (int)s->pixformat, (int)target_fs);
     if (s->id.PID == OV3660_PID) {
       s->set_vflip(s, 1);
       s->set_brightness(s, 1);
@@ -550,7 +584,8 @@ static esp_err_t capture_handler(httpd_req_t *req) {
 
   uint8_t *send_copy = NULL;
   if (ok && jpg_buf && jpg_len > 0) {
-    send_copy = (uint8_t *)heap_caps_malloc(jpg_len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    send_copy = (uint8_t *)heap_caps_malloc(jpg_len, MALLOC_CAP_SPIRAM |
+                                                         MALLOC_CAP_8BIT);
     if (!send_copy) {
       send_copy = (uint8_t *)malloc(jpg_len);
     }
@@ -569,7 +604,8 @@ static esp_err_t capture_handler(httpd_req_t *req) {
   }
 
   httpd_resp_set_type(req, "image/jpeg");
-  httpd_resp_set_hdr(req, "Content-Disposition", "inline; filename=capture.jpg");
+  httpd_resp_set_hdr(req, "Content-Disposition",
+                     "inline; filename=capture.jpg");
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
 
   esp_err_t res = httpd_resp_send(req, (const char *)send_copy, jpg_len);
@@ -583,14 +619,15 @@ static esp_err_t stream_handler(httpd_req_t *req) {
     return res;
   }
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-  httpd_resp_set_hdr(req, "X-Framerate", "8");
+  httpd_resp_set_hdr(req, "X-Framerate", "12");
 
   int fd = httpd_req_to_sockfd(req);
   int nodelay = 1;
   setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
 
   size_t stream_buf_cap = 160 * 1024;
-  uint8_t *stream_buf = (uint8_t *)heap_caps_malloc(stream_buf_cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  uint8_t *stream_buf = (uint8_t *)heap_caps_malloc(
+      stream_buf_cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (!stream_buf) {
     stream_buf = (uint8_t *)malloc(stream_buf_cap);
   }
@@ -644,7 +681,8 @@ static esp_err_t stream_handler(httpd_req_t *req) {
       break;
     }
 
-    int hlen = snprintf(part_hdr, sizeof(part_hdr), STREAM_HEADER_FMT, (unsigned int)jpg_len);
+    int hlen = snprintf(part_hdr, sizeof(part_hdr), STREAM_HEADER_FMT,
+                        (unsigned int)jpg_len);
     res = httpd_resp_send_chunk(req, part_hdr, hlen);
     if (res == ESP_OK) {
       res = httpd_resp_send_chunk(req, (const char *)stream_buf, jpg_len);
@@ -652,11 +690,11 @@ static esp_err_t stream_handler(httpd_req_t *req) {
     int64_t t_send1 = esp_timer_get_time();
 
     if (fps_frame_count == 0) {
-      Serial.printf("Frame timing: get=%ldms enc=%ldms send=%ldms bytes=%u aligned=%d\n",
-                    (long)((t_get1 - t_get0) / 1000),
-                    (long)((t_enc1 - t_get1) / 1000),
-                    (long)((t_send1 - t_enc1) / 1000),
-                    (unsigned int)jpg_len, (int)aligned16);
+      Serial.printf(
+          "Frame timing: get=%ldms enc=%ldms send=%ldms bytes=%u aligned=%d\n",
+          (long)((t_get1 - t_get0) / 1000), (long)((t_enc1 - t_get1) / 1000),
+          (long)((t_send1 - t_enc1) / 1000), (unsigned int)jpg_len,
+          (int)aligned16);
     }
 
     if (res != ESP_OK) {
@@ -772,33 +810,25 @@ void startCameraServer() {
   config.stack_size = 16384;
   config.core_id = 0;
 
-  httpd_uri_t index_uri = {
-    .uri       = "/",
-    .method    = HTTP_GET,
-    .handler   = index_handler,
-    .user_ctx  = NULL
-  };
+  httpd_uri_t index_uri = {.uri = "/",
+                           .method = HTTP_GET,
+                           .handler = index_handler,
+                           .user_ctx = NULL};
 
-  httpd_uri_t fps_uri = {
-    .uri       = "/fps",
-    .method    = HTTP_GET,
-    .handler   = fps_handler,
-    .user_ctx  = NULL
-  };
+  httpd_uri_t fps_uri = {.uri = "/fps",
+                         .method = HTTP_GET,
+                         .handler = fps_handler,
+                         .user_ctx = NULL};
 
-  httpd_uri_t capture_uri = {
-    .uri       = "/capture",
-    .method    = HTTP_GET,
-    .handler   = capture_handler,
-    .user_ctx  = NULL
-  };
+  httpd_uri_t capture_uri = {.uri = "/capture",
+                             .method = HTTP_GET,
+                             .handler = capture_handler,
+                             .user_ctx = NULL};
 
-  httpd_uri_t control_uri = {
-    .uri       = "/control",
-    .method    = HTTP_GET,
-    .handler   = control_handler,
-    .user_ctx  = NULL
-  };
+  httpd_uri_t control_uri = {.uri = "/control",
+                             .method = HTTP_GET,
+                             .handler = control_handler,
+                             .user_ctx = NULL};
 
   if (httpd_start(&camera_httpd, &config) == ESP_OK) {
     httpd_register_uri_handler(camera_httpd, &index_uri);
@@ -813,12 +843,10 @@ void startCameraServer() {
   stream_config.stack_size = 16384;
   stream_config.core_id = 0;
 
-  httpd_uri_t stream_uri = {
-    .uri       = "/stream",
-    .method    = HTTP_GET,
-    .handler   = stream_handler,
-    .user_ctx  = NULL
-  };
+  httpd_uri_t stream_uri = {.uri = "/stream",
+                            .method = HTTP_GET,
+                            .handler = stream_handler,
+                            .user_ctx = NULL};
 
   if (httpd_start(&stream_httpd, &stream_config) == ESP_OK) {
     httpd_register_uri_handler(stream_httpd, &stream_uri);
@@ -834,12 +862,16 @@ void setup() {
   cam_mutex = xSemaphoreCreateMutex();
 
   if (!initCamera(FRAMESIZE_VGA)) {
-    Serial.println("Camera initialization failed! Check ribbon cable / pin map.");
+    Serial.println(
+        "Camera initialization failed! Check ribbon cable / pin map.");
     return;
   }
 
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
+  if (!WiFi.config(CAM_STATIC_IP, WIFI_GATEWAY, WIFI_SUBNET, WIFI_DNS1, WIFI_DNS2)) {
+    Serial.println("WARNING: Failed to configure static IP!");
+  }
   WiFi.begin(WIFI_SSID, WIFI_PASS);
 
   Serial.printf("Connecting to WiFi \"%s\"", WIFI_SSID);
@@ -850,14 +882,18 @@ void setup() {
     if (millis() - startMs > 20000) {
       Serial.println("\nWiFi connection timeout, retrying...");
       WiFi.disconnect();
+      WiFi.config(CAM_STATIC_IP, WIFI_GATEWAY, WIFI_SUBNET, WIFI_DNS1, WIFI_DNS2);
       WiFi.begin(WIFI_SSID, WIFI_PASS);
       startMs = millis();
     }
   }
 
   Serial.println("\nWiFi connected!");
-  Serial.print("Open in browser: http://");
+  Serial.print("Static IP: http://");
   Serial.println(WiFi.localIP());
+  Serial.print("MJPEG Stream: http://");
+  Serial.print(WiFi.localIP());
+  Serial.println(":81/stream");
 
   if (MDNS.begin("esp32-cam")) {
     Serial.println("mDNS ready: http://esp32-cam.local");
@@ -868,5 +904,17 @@ void setup() {
 }
 
 void loop() {
-  delay(10000);
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("WiFi disconnected, reconnecting with static IP...");
+    WiFi.disconnect();
+    WiFi.config(CAM_STATIC_IP, WIFI_GATEWAY, WIFI_SUBNET, WIFI_DNS1, WIFI_DNS2);
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+    unsigned long startMs = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - startMs < 15000) {
+      delay(500);
+      Serial.print(".");
+    }
+    Serial.println();
+  }
+  delay(2000);
 }

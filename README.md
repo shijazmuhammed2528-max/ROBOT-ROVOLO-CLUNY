@@ -1,17 +1,20 @@
 # ROBOT ROVOLO CLUNY
 
-Project repository for **ROBOT ROVOLO CLUNY**, containing the ESP32-S3 camera firmware and the Python voice chatbot.
+Project repository for **ROBOT ROVOLO CLUNY**, combining an ESP32-S3 camera node, an ESP32 neck servo node, and a laptop server for human-like eye-contact tracking and voice conversation.
 
 ## Project Structure
 
 ```text
 ROBOT-ROVOLO-CLUNY/
 ├── firmware/
-│   └── Esp32_camara/
-│       ├── Esp32_camara.ino     # ESP32-S3 GC2145/OV camera web stream (640x480 @ 8 FPS)
-│       └── secrets.example.h    # Template for Wi-Fi credentials (copy to secrets.h)
+│   ├── Esp32_camara/
+│   │   ├── Esp32_camara.ino     # ESP32-S3 camera stream (Static IP 192.168.111.201)
+│   │   └── secrets.example.h    # Template for Wi-Fi credentials
+│   └── ESP32_servo/
+│       └── ESP32_servo.ino      # ESP32 MG995 neck servo (Static IP 192.168.111.202)
 ├── src/
-│   └── Test.py                  # Two-mode Groq voice chatbot ([W] Normal / [P] Hold-Q)
+│   ├── Test.py                  # Voice chatbot + eye-contact tracking orchestrator
+│   └── eye_contact_tracker.py   # OpenCV + MediaPipe FaceLandmarker speaker lock & servo server
 ├── docs/
 ├── .gitignore
 └── README.md
@@ -19,21 +22,19 @@ ROBOT-ROVOLO-CLUNY/
 
 ## Components
 
-### 1. ESP32-S3 Camera Firmware (`firmware/Esp32_camara/Esp32_camara.ino`)
-- Supports ESP32-S3 camera modules with hardware JPEG or software SIMD JPEG fallback (`esp_new_jpeg` for sensors like `GC2145`).
-- Streams MJPEG on port `81` (`/stream`), web UI + `/capture` + `/fps` on port `80` (default `640x480` at `8 FPS`).
-- Copy `firmware/Esp32_camara/secrets.example.h` to `secrets.h` and set `WIFI_SSID` / `WIFI_PASS` before flashing.
+### 1. ESP32-S3 Camera (`firmware/Esp32_camara/Esp32_camara.ino`)
+- Static IP `192.168.111.201` (gateway/DNS `192.168.111.53`).
+- Streams MJPEG on port `81` (`/stream`) at `12` FPS and serves web UI + `/capture` + `/fps` on port `80`.
 
-### 2. Voice Chatbot (`src/Test.py`)
-- **Two modes:**
-  - `[W]` **Normal Mode:** Hands-free continuous conversation using live RMS voice activity detection.
-  - `[P]` **Push-to-Talk Mode:** Hold `[Q]` to record and release to send.
-- Prioritizes external USB-C/USB microphones first (`MIC -> External`), falling back to the built-in laptop mic (`MIC -> Laptop`) if unavailable.
-- Requires `edge-tts` (`pip install edge-tts`) and `GROQ_API_KEY` set in the environment (or entered at prompt).
+### 2. ESP32 Neck Servo (`firmware/ESP32_servo/ESP32_servo.ino`)
+- Static IP `192.168.111.202` driving an MG995 180° servo on `GPIO 18` with smooth easing.
+- Connects to the laptop TCP server (`192.168.111.111:8766`) and accepts UDP (`4210`) + HTTP (`80`: `/status`, `/angle?deg=...`, `/center`).
 
-## Getting Started
+### 3. Laptop Server (`src/Test.py` & `src/eye_contact_tracker.py`)
+- Streams video from `192.168.111.201:81/stream`, detects faces/head pose/lip motion via MediaPipe `FaceLandmarker`, and renders an OpenCV live window (`SPEAK` / `NOT SPEAK` bounding boxes) plus a browser preview at `http://127.0.0.1:8080/`.
+- Locks onto the speaker who is looking at the camera with moving lips, tracks them left/right with the neck servo, and releases the lock after TTS response playback completes.
+- Create `.env` (gitignored) with `GROQ_API_KEY=...` or set `GROQ_API_KEY` in your environment before running:
 
 ```bash
-git clone https://github.com/shijazmuhammed2528-max/ROBOT-ROVOLO-CLUNY.git
-cd ROBOT-ROVOLO-CLUNY
+python src/Test.py
 ```

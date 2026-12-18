@@ -26,3 +26,6 @@ build/
 *.a
 .pio/
 build/
+
+# Vision models (auto-downloaded on first run)
+models/*.task
