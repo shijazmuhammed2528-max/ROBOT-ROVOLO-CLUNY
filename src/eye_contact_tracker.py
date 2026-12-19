@@ -34,16 +34,46 @@ from mediapipe.tasks.python import vision as mp_vision
 import numpy as np
 
 # ---------------------------------------------------------------------------
-# Network & Hardware Configuration
+# Network & Hardware Configuration (Auto-discovers active Wi-Fi/hotspot subnet)
 # ---------------------------------------------------------------------------
-CAMERA_STREAM_URL = os.environ.get(
-    "ESP32_CAM_STREAM_URL", "http://192.168.111.201:81/stream"
-)
-SERVO_STATIC_IP = os.environ.get("ESP32_SERVO_IP", "192.168.111.202")
+DISCOVERY_UDP_PORT = int(os.environ.get("CLUNY_DISCOVERY_PORT", "4211"))
+CAM_STATIC_HOST_OCTET = 201
+SERVO_STATIC_HOST_OCTET = 202
+
+CAMERA_STREAM_URL = os.environ.get("ESP32_CAM_STREAM_URL", "auto")
+SERVO_STATIC_IP = os.environ.get("ESP32_SERVO_IP", "auto")
 SERVO_UDP_PORT = int(os.environ.get("ESP32_SERVO_UDP_PORT", "4210"))
 LAPTOP_TCP_HOST = "0.0.0.0"
 LAPTOP_TCP_PORT = int(os.environ.get("LAPTOP_SERVO_TCP_PORT", "8766"))
 PREVIEW_HTTP_PORT = int(os.environ.get("VISION_PREVIEW_PORT", "8080"))
+
+
+def _get_local_ipv4() -> str:
+    """Return the active local IPv4 address on the Wi-Fi / LAN interface."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("8.8.8.8", 80))
+        ip = sock.getsockname()[0]
+        if ip and not ip.startswith("127."):
+            return ip
+    except OSError:
+        pass
+    finally:
+        sock.close()
+    try:
+        host_ip = socket.gethostbyname(socket.gethostname())
+        if host_ip and not host_ip.startswith("127."):
+            return host_ip
+    except OSError:
+        pass
+    return "192.168.111.111"
+
+
+def _default_subnet_ip(host_octet: int) -> str:
+    parts = _get_local_ipv4().split(".")
+    if len(parts) == 4:
+        return f"{parts[0]}.{parts[1]}.{parts[2]}.{host_octet}"
+    return f"192.168.111.{host_octet}"
 
 MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "face_landmarker.task"
 MODEL_DOWNLOAD_URL = (
@@ -395,7 +425,12 @@ class ServoLinkServer:
     ) -> None:
         self._tcp_host = tcp_host
         self._tcp_port = tcp_port
-        self._udp_target = (udp_ip, udp_port)
+        resolved_ip = (
+            _default_subnet_ip(SERVO_STATIC_HOST_OCTET)
+            if udp_ip == "auto"
+            else udp_ip
+        )
+        self._udp_target = (resolved_ip, udp_port)
         self._udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._tcp_server: socket.socket | None = None
         self._clients: list[socket.socket] = []
@@ -444,6 +479,16 @@ class ServoLinkServer:
     def tcp_client_count(self) -> int:
         with self._lock:
             return len(self._clients)
+
+    def set_udp_ip(self, ip: str) -> None:
+        with self._lock:
+            if ip and ip != self._udp_target[0]:
+                self._udp_target = (ip, self._udp_target[1])
+                print(f"\n[Servo] Target IP updated to {ip}:{self._udp_target[1]}")
+
+    def current_udp_ip(self) -> str:
+        with self._lock:
+            return self._udp_target[0]
 
     def send_angle(self, angle_deg: float, force: bool = False) -> None:
         now = time.monotonic()
@@ -502,6 +547,8 @@ class ServoLinkServer:
             conn.settimeout(0.2)
             with self._lock:
                 self._clients.append(conn)
+                if addr and addr[0]:
+                    self._udp_target = (addr[0], self._udp_target[1])
             threading.Thread(
                 target=self._read_client_loop, args=(conn, addr), daemon=True
             ).start()
@@ -537,7 +584,22 @@ class LatestFrameStream:
         self._thread: threading.Thread | None = None
         self._latest_frame: np.ndarray | None = None
         self._latest_ts = 0.0
+        self._discovered_url: str | None = None
+        self.active_url: str = (
+            f"http://{_default_subnet_ip(CAM_STATIC_HOST_OCTET)}:81/stream"
+            if source == "auto"
+            else source
+        )
         self.connected = False
+
+    def set_discovered_ip(self, ip: str) -> None:
+        if not ip:
+            return
+        url = f"http://{ip}:81/stream"
+        with self._lock:
+            if self._discovered_url != url:
+                self._discovered_url = url
+                print(f"\n[Vision] Discovered ESP32-S3 camera at {url}")
 
     def start(self) -> None:
         if self._thread is not None:
@@ -563,11 +625,24 @@ class LatestFrameStream:
             self._latest_frame = frame
             self._latest_ts = time.monotonic()
 
+    def _candidate_urls(self) -> list[str]:
+        if self.source != "auto":
+            return [self.source]
+        urls: list[str] = []
+        with self._lock:
+            if self._discovered_url:
+                urls.append(self._discovered_url)
+        subnet_url = f"http://{_default_subnet_ip(CAM_STATIC_HOST_OCTET)}:81/stream"
+        for candidate in (subnet_url, "http://esp32-cam.local:81/stream"):
+            if candidate not in urls:
+                urls.append(candidate)
+        return urls
+
     def _run(self) -> None:
         if self.source.isdigit():
             self._run_webcam(int(self.source))
         else:
-            self._run_mjpeg(self.source)
+            self._run_mjpeg()
 
     def _run_webcam(self, index: int) -> None:
         while not self._stop.is_set():
@@ -587,11 +662,16 @@ class LatestFrameStream:
                 self.connected = False
                 cap.release()
 
-    def _run_mjpeg(self, url: str) -> None:
+    def _run_mjpeg(self) -> None:
+        idx = 0
         while not self._stop.is_set():
+            candidates = self._candidate_urls()
+            url = candidates[idx % len(candidates)]
+            idx += 1
+            self.active_url = url
             try:
                 req = urllib.request.Request(url, headers={"User-Agent": "ClunyVision/1.0"})
-                with urllib.request.urlopen(req, timeout=6.0) as resp:
+                with urllib.request.urlopen(req, timeout=3.5) as resp:
                     self.connected = True
                     buf = bytearray()
                     while not self._stop.is_set():
@@ -618,9 +698,92 @@ class LatestFrameStream:
                                 self._set_frame(frame)
             except Exception:
                 self.connected = False
-                self._stop.wait(1.0)
+                self._stop.wait(0.6)
             finally:
                 self.connected = False
+
+
+class _DiscoveryService:
+    """UDP discovery beacon/listener on port 4211 for ESP32-S3 cam & ESP32 servo."""
+
+    def __init__(
+        self,
+        stream: LatestFrameStream,
+        servo: ServoLinkServer,
+        tcp_port: int,
+        allow_cam_discovery: bool,
+        allow_servo_discovery: bool,
+    ) -> None:
+        self._stream = stream
+        self._servo = servo
+        self._tcp_port = tcp_port
+        self._allow_cam = allow_cam_discovery
+        self._allow_servo = allow_servo_discovery
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.5)
+            self._thread = None
+
+    def _run(self) -> None:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        try:
+            sock.bind(("0.0.0.0", DISCOVERY_UDP_PORT))
+        except OSError:
+            pass
+        sock.settimeout(0.4)
+
+        last_announce = 0.0
+        try:
+            while not self._stop.is_set():
+                now = time.monotonic()
+                if now - last_announce >= 2.0:
+                    last_announce = now
+                    local_ip = _get_local_ipv4()
+                    parts = local_ip.split(".")
+                    bcast_ip = (
+                        f"{parts[0]}.{parts[1]}.{parts[2]}.255"
+                        if len(parts) == 4
+                        else "255.255.255.255"
+                    )
+                    for target in (bcast_ip, "255.255.255.255"):
+                        try:
+                            sock.sendto(
+                                f"CLUNY_SERVER {local_ip} {self._tcp_port}\n".encode("ascii"),
+                                (target, DISCOVERY_UDP_PORT),
+                            )
+                            sock.sendto(b"DISCOVER_CLUNY\n", (target, DISCOVERY_UDP_PORT))
+                        except OSError:
+                            pass
+
+                try:
+                    data, addr = sock.recvfrom(256)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+
+                msg = data.decode("ascii", errors="ignore").strip()
+                if msg.startswith("CLUNY_CAM ") and self._allow_cam:
+                    ip = msg.split(None, 1)[1].strip() or addr[0]
+                    self._stream.set_discovered_ip(ip)
+                elif msg.startswith("CLUNY_SERVO ") and self._allow_servo:
+                    ip = msg.split(None, 1)[1].strip() or addr[0]
+                    self._servo.set_udp_ip(ip)
+        finally:
+            sock.close()
 
 
 class _PreviewServer:
@@ -736,6 +899,13 @@ class EyeContactTracker:
         self._servo = ServoLinkServer(
             tcp_port=tcp_port, udp_ip=servo_ip, udp_port=servo_udp_port
         )
+        self._discovery = _DiscoveryService(
+            stream=self._stream,
+            servo=self._servo,
+            tcp_port=tcp_port,
+            allow_cam_discovery=(camera_source == "auto"),
+            allow_servo_discovery=(servo_ip == "auto"),
+        )
         self._preview = _PreviewServer(preview_port) if preview_port else None
         self._tracker = PersonTracker()
 
@@ -751,6 +921,7 @@ class EyeContactTracker:
         ensure_face_landmarker_model()
         self._servo.start()
         self._stream.start()
+        self._discovery.start()
         if self._preview is not None:
             try:
                 self._preview.start()
@@ -766,6 +937,7 @@ class EyeContactTracker:
         if self._thread is not None:
             self._thread.join(timeout=2.5)
             self._thread = None
+        self._discovery.stop()
         self._stream.stop()
         self._servo.send_center()
         self._servo.stop()
@@ -998,7 +1170,7 @@ class EyeContactTracker:
                         )
                         cv2.putText(
                             placeholder,
-                            self._stream.source,
+                            self._stream.active_url,
                             (110, 210),
                             cv2.FONT_HERSHEY_SIMPLEX,
                             0.55,

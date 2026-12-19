@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <WiFi.h>
+#include <WiFiUdp.h>
 #include <ESPmDNS.h>
 #include <lwip/sockets.h>
 #include "esp_camera.h"
@@ -15,13 +16,13 @@ const char *WIFI_SSID = "Asus H";
 const char *WIFI_PASS = "12345678";
 
 // ---------------------------------------------------------------------------
-// Static IP Configuration (match your Wi-Fi / hotspot subnet)
+// Auto-Subnet Static IP & UDP Discovery (works even when hotspot subnet changes)
 // ---------------------------------------------------------------------------
-const IPAddress CAM_STATIC_IP(192, 168, 111, 201);
-const IPAddress WIFI_GATEWAY(192, 168, 111, 53);
-const IPAddress WIFI_SUBNET(255, 255, 255, 0);
-const IPAddress WIFI_DNS1(192, 168, 111, 53);
-const IPAddress WIFI_DNS2(8, 8, 8, 8);
+constexpr uint8_t CAM_STATIC_HOST_OCTET = 201;
+constexpr uint16_t DISCOVERY_UDP_PORT = 4211;
+
+WiFiUDP discoveryUdp;
+static unsigned long lastBeaconMs = 0;
 
 // ---------------------------------------------------------------------------
 // Camera Pin Map: ESP32-S3-WROOM CAM / ESP32-S3-EYE (CH343 USB-UART boards)
@@ -853,11 +854,107 @@ void startCameraServer() {
   }
 }
 
+bool hasValidIp() {
+  IPAddress ip = WiFi.localIP();
+  IPAddress gw = WiFi.gatewayIP();
+  return WiFi.status() == WL_CONNECTED && ip[0] != 0 && ip[0] != 255 && gw[0] != 0 && gw[0] != 255;
+}
+
+bool connectWifiWithTimeout(unsigned long timeoutMs, bool requireGateway = true) {
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  unsigned long startMs = millis();
+  while (millis() - startMs < timeoutMs) {
+    if (requireGateway ? hasValidIp()
+                       : (WiFi.status() == WL_CONNECTED && WiFi.localIP()[0] != 0 && WiFi.localIP()[0] != 255)) {
+      Serial.println();
+      return true;
+    }
+    delay(250);
+    Serial.print(".");
+  }
+  Serial.println();
+  return false;
+}
+
+void connectWifiAutoStaticIp() {
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+
+  // Step 1: Join via DHCP (0.0.0.0 clears any static IP) to learn active hotspot subnet
+  WiFi.disconnect(false);
+  WiFi.config(IPAddress((uint32_t)0), IPAddress((uint32_t)0), IPAddress((uint32_t)0));
+  Serial.printf("Connecting to WiFi \"%s\" (DHCP subnet check)...", WIFI_SSID);
+  while (!connectWifiWithTimeout(15000, true)) {
+    Serial.println("Retrying WiFi...");
+    WiFi.disconnect(false);
+  }
+
+  IPAddress dhcpIp = WiFi.localIP();
+  IPAddress gw = WiFi.gatewayIP();
+  IPAddress mask = WiFi.subnetMask();
+  IPAddress dns = WiFi.dnsIP();
+  if (dns[0] == 0 || dns[0] == 255) {
+    dns = gw;
+  }
+  IPAddress fixedIp(dhcpIp[0], dhcpIp[1], dhcpIp[2], CAM_STATIC_HOST_OCTET);
+
+  // Step 2: Lock static host .201 on the active subnet
+  if (dhcpIp != fixedIp) {
+    Serial.printf("Locking static IP %s (gw %s)...\n",
+                  fixedIp.toString().c_str(), gw.toString().c_str());
+    WiFi.disconnect(false);
+    delay(150);
+    if (WiFi.config(fixedIp, gw, mask, dns, IPAddress(8, 8, 8, 8))) {
+      if (!connectWifiWithTimeout(8000, true)) {
+        Serial.println("Static IP timeout; falling back to DHCP...");
+        WiFi.disconnect(false);
+        WiFi.config(IPAddress((uint32_t)0), IPAddress((uint32_t)0), IPAddress((uint32_t)0));
+        connectWifiWithTimeout(15000, true);
+      }
+    }
+  }
+}
+
+void sendDiscoveryBeacon(const IPAddress &target, uint16_t port) {
+  if (WiFi.status() != WL_CONNECTED) {
+    return;
+  }
+  discoveryUdp.beginPacket(target, port);
+  discoveryUdp.printf("CLUNY_CAM %s\n", WiFi.localIP().toString().c_str());
+  discoveryUdp.endPacket();
+}
+
+void handleDiscoveryUdp() {
+  if (WiFi.status() != WL_CONNECTED) {
+    return;
+  }
+  int pktSize = discoveryUdp.parsePacket();
+  while (pktSize > 0) {
+    char buf[96];
+    int len = discoveryUdp.read(buf, sizeof(buf) - 1);
+    if (len > 0) {
+      buf[len] = '\0';
+      if (strncmp(buf, "DISCOVER_CLUNY", 14) == 0) {
+        sendDiscoveryBeacon(discoveryUdp.remoteIP(), DISCOVERY_UDP_PORT);
+      }
+    }
+    pktSize = discoveryUdp.parsePacket();
+  }
+
+  unsigned long now = millis();
+  if (now - lastBeaconMs >= 2000) {
+    lastBeaconMs = now;
+    IPAddress bcast = WiFi.localIP();
+    bcast[3] = 255;
+    sendDiscoveryBeacon(bcast, DISCOVERY_UDP_PORT);
+  }
+}
+
 void setup() {
   Serial.begin(115200);
   Serial.setDebugOutput(true);
   delay(800);
-  Serial.println("\n=== ESP32-S3 Camera Web Server (30 FPS Turbo) ===");
+  Serial.println("\n=== ESP32-S3 Camera Web Server ===");
 
   cam_mutex = xSemaphoreCreateMutex();
 
@@ -867,29 +964,10 @@ void setup() {
     return;
   }
 
-  WiFi.mode(WIFI_STA);
-  WiFi.setSleep(false);
-  if (!WiFi.config(CAM_STATIC_IP, WIFI_GATEWAY, WIFI_SUBNET, WIFI_DNS1, WIFI_DNS2)) {
-    Serial.println("WARNING: Failed to configure static IP!");
-  }
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  connectWifiAutoStaticIp();
 
-  Serial.printf("Connecting to WiFi \"%s\"", WIFI_SSID);
-  unsigned long startMs = millis();
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(500);
-    Serial.print(".");
-    if (millis() - startMs > 20000) {
-      Serial.println("\nWiFi connection timeout, retrying...");
-      WiFi.disconnect();
-      WiFi.config(CAM_STATIC_IP, WIFI_GATEWAY, WIFI_SUBNET, WIFI_DNS1, WIFI_DNS2);
-      WiFi.begin(WIFI_SSID, WIFI_PASS);
-      startMs = millis();
-    }
-  }
-
-  Serial.println("\nWiFi connected!");
-  Serial.print("Static IP: http://");
+  Serial.println("WiFi connected!");
+  Serial.print("Camera IP: http://");
   Serial.println(WiFi.localIP());
   Serial.print("MJPEG Stream: http://");
   Serial.print(WiFi.localIP());
@@ -899,22 +977,17 @@ void setup() {
     Serial.println("mDNS ready: http://esp32-cam.local");
   }
 
+  discoveryUdp.begin(DISCOVERY_UDP_PORT);
   startCameraServer();
   Serial.println("Camera web server started.");
 }
 
 void loop() {
   if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("WiFi disconnected, reconnecting with static IP...");
-    WiFi.disconnect();
-    WiFi.config(CAM_STATIC_IP, WIFI_GATEWAY, WIFI_SUBNET, WIFI_DNS1, WIFI_DNS2);
-    WiFi.begin(WIFI_SSID, WIFI_PASS);
-    unsigned long startMs = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - startMs < 15000) {
-      delay(500);
-      Serial.print(".");
-    }
-    Serial.println();
+    Serial.println("WiFi disconnected, reconnecting...");
+    connectWifiAutoStaticIp();
+  } else {
+    handleDiscoveryUdp();
   }
-  delay(2000);
+  delay(100);
 }

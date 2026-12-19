@@ -94,21 +94,21 @@ OledRightWire1 oledRight(U8G2_R0);
 #endif
 
 // ---------------------------------------------------------------------------
-// Wi-Fi & Static IP Configuration (match your Wi-Fi / hotspot subnet)
+// Wi-Fi & Auto-Subnet Static IP (locks .202 on whatever subnet hotspot uses)
 // ---------------------------------------------------------------------------
 const char *WIFI_SSID = "Asus H";
 const char *WIFI_PASS = "12345678";
 
-const IPAddress SERVO_STATIC_IP(192, 168, 111, 202);
-const IPAddress WIFI_GATEWAY(192, 168, 111, 53);
-const IPAddress WIFI_SUBNET(255, 255, 255, 0);
-const IPAddress WIFI_DNS1(192, 168, 111, 53);
-const IPAddress WIFI_DNS2(8, 8, 8, 8);
+constexpr uint8_t SERVO_STATIC_HOST_OCTET = 202;
+constexpr uint16_t SERVO_UDP_PORT = 4210;
+constexpr uint16_t DISCOVERY_UDP_PORT = 4211;
+constexpr uint16_t DEFAULT_LAPTOP_TCP_PORT = 8766;
 
-// Laptop server (ESP32 servo connects here AND also accepts UDP/HTTP at its static IP)
-const char *LAPTOP_SERVER_IP = "192.168.111.111";
-const uint16_t LAPTOP_SERVER_PORT = 8766;
-const uint16_t SERVO_UDP_PORT = 4210;
+WiFiUDP discoveryUdp;
+static IPAddress discoveredLaptopIp;
+static uint16_t discoveredLaptopPort = DEFAULT_LAPTOP_TCP_PORT;
+static bool hasLaptopServer = false;
+static unsigned long lastBeaconMs = 0;
 
 // ---------------------------------------------------------------------------
 // MG995 Neck Servo Configuration (180-degree servo on GPIO 18)
@@ -366,13 +366,39 @@ void setupHttpEndpoints() {
 // ---------------------------------------------------------------------------
 // OLED Eye Drawing Helpers
 // ---------------------------------------------------------------------------
+// Safe rounded-box wrapper: prevents uint16_t underflow inside u8g2_DrawRBox
+// when 2 * r >= min(w, h) or coordinates go negative.
+void safeDrawRBox(U8G2 &disp, int x, int y, int w, int h, int r) {
+  if (w <= 0 || h <= 0) {
+    return;
+  }
+  if (x < 0) {
+    w += x;
+    x = 0;
+  }
+  if (y < 0) {
+    h += y;
+    y = 0;
+  }
+  if (w <= 0 || h <= 0) {
+    return;
+  }
+  int maxR = (min(w, h) - 1) / 2;
+  int safeR = constrain(r, 0, max(0, maxR));
+  if (safeR <= 0) {
+    disp.drawBox((u8g2_uint_t)x, (u8g2_uint_t)y, (u8g2_uint_t)w, (u8g2_uint_t)h);
+  } else {
+    disp.drawRBox((u8g2_uint_t)x, (u8g2_uint_t)y, (u8g2_uint_t)w, (u8g2_uint_t)h, (u8g2_uint_t)safeR);
+  }
+}
+
 void drawHeartShape(U8G2 &disp, int cx, int cy, float scale) {
   int r = max(3, (int)lroundf(7.5f * scale));
   int dx = max(3, (int)lroundf(7.0f * scale));
-  int topY = cy - (int)lroundf(4.0f * scale);
+  int topY = max(r, cy - (int)lroundf(4.0f * scale));
   int triTopY = cy - (int)lroundf(1.5f * scale);
   int triHalfW = max(6, (int)lroundf(14.5f * scale));
-  int botY = cy + (int)lroundf(15.0f * scale);
+  int botY = min(63, cy + (int)lroundf(15.0f * scale));
 
   disp.setDrawColor(1);
   disp.drawDisc(cx - dx, topY, r);
@@ -394,7 +420,7 @@ void drawOneEye(
   if (mood == MOOD_CLOSED) {
     disp.setDrawColor(1);
     int lidW = baseW;
-    disp.drawRBox(cx - lidW / 2, cy - 1, lidW, 4, 2);
+    safeDrawRBox(disp, cx - lidW / 2, cy - 1, lidW, 4, 1);
     return;
   }
 
@@ -415,12 +441,14 @@ void drawOneEye(
   if (drawHappyArc) {
     int bounceY = (mood == MOOD_HAPPY) ? (int)lroundf(2.0f * sinf((float)now * 0.012f)) : 0;
     int hy = cy + bounceY;
+    int arcW = baseW + 4;
+    int arcH = max(20, (baseH * 3) / 4);
+    int arcR = min(arcW / 3, (arcH - 2) / 2);
+
     disp.setDrawColor(1);
-    int arcW = baseW + 6;
-    int arcH = max(16, (baseH * 3) / 4);
-    disp.drawRBox(cx - arcW / 2, hy - arcH / 2, arcW, arcH, arcW / 3);
+    safeDrawRBox(disp, cx - arcW / 2, hy - arcH / 2, arcW, arcH, arcR);
     disp.setDrawColor(0);
-    disp.drawRBox(cx - arcW / 2 - 2, hy - arcH / 2 + 8, arcW + 4, arcH, arcW / 3);
+    safeDrawRBox(disp, cx - arcW / 2 - 2, hy - arcH / 2 + 10, arcW + 4, arcH, arcR);
     disp.setDrawColor(1);
     return;
   }
@@ -433,10 +461,10 @@ void drawOneEye(
   int curH = max(4, (int)lroundf((float)drawHBase * blinkRatio));
   int x0 = cx - drawW / 2;
   int y0 = cy - curH / 2;
-  int radius = min(10, min(drawW / 2, curH / 2));
+  int radius = min(10, (min(drawW, curH) - 1) / 2);
 
   disp.setDrawColor(1);
-  disp.drawRBox(x0, y0, drawW, curH, radius);
+  safeDrawRBox(disp, x0, y0, drawW, curH, radius);
 
   if (mood == MOOD_SURPRISED && curH > 16) {
     // Expressive dark pupil + tiny white sparkle catchlight
@@ -574,11 +602,13 @@ void updateAndDrawEyes() {
 
 void initOleds() {
   Wire.begin(OLED1_SDA_PIN, OLED1_SCL_PIN, 400000);
+  Wire.setTimeOut(20);
   oledLeft.setI2CAddress(OLED1_ADDR * 2);
   oledLeft.begin();
 
 #if DUAL_OLED_MODE
   Wire1.begin(OLED2_SDA_PIN, OLED2_SCL_PIN, 400000);
+  Wire1.setTimeOut(20);
   oledRight.setI2CAddress(OLED2_ADDR * 2);
   oledRight.begin();
 #endif
@@ -588,35 +618,125 @@ void initOleds() {
 }
 
 // ---------------------------------------------------------------------------
-// Wi-Fi, TCP/UDP & Smooth Servo Loop
+// Wi-Fi, Auto-Discovery, TCP/UDP & Smooth Servo Loop
 // ---------------------------------------------------------------------------
-void connectWifiWithStaticIp() {
-  WiFi.mode(WIFI_STA);
-  WiFi.setSleep(false);
-  if (!WiFi.config(SERVO_STATIC_IP, WIFI_GATEWAY, WIFI_SUBNET, WIFI_DNS1, WIFI_DNS2)) {
-    Serial.println("WARNING: Failed to configure static IP!");
-  }
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
+bool hasValidWifiIp() {
+  IPAddress ip = WiFi.localIP();
+  IPAddress gw = WiFi.gatewayIP();
+  return WiFi.status() == WL_CONNECTED && ip[0] != 0 && ip[0] != 255 && gw[0] != 0 && gw[0] != 255;
+}
 
-  Serial.printf("Connecting to WiFi \"%s\"", WIFI_SSID);
+bool waitWifiConnected(unsigned long timeoutMs) {
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
   unsigned long startMs = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - startMs < 20000) {
+  while (millis() - startMs < timeoutMs) {
+    if (hasValidWifiIp()) {
+      Serial.println();
+      return true;
+    }
     updateAndDrawEyes(); // Keep showing closed eyes while connecting
     delay(40);
   }
   Serial.println();
+  return false;
+}
+
+void connectWifiAutoStaticIp() {
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+
+  // Step 1: Join via DHCP (0.0.0.0 clears any static IP) to discover active hotspot subnet
+  WiFi.disconnect(false);
+  WiFi.config(IPAddress((uint32_t)0), IPAddress((uint32_t)0), IPAddress((uint32_t)0));
+  Serial.printf("Connecting to WiFi \"%s\" (DHCP subnet check)...", WIFI_SSID);
+  if (!waitWifiConnected(15000)) {
+    Serial.println("Initial WiFi connection timed out; will keep retrying in loop().");
+    return;
+  }
+
+  IPAddress dhcpIp = WiFi.localIP();
+  IPAddress gw = WiFi.gatewayIP();
+  IPAddress mask = WiFi.subnetMask();
+  IPAddress dns = WiFi.dnsIP();
+  if (dns[0] == 0 || dns[0] == 255) {
+    dns = gw;
+  }
+  IPAddress fixedIp(dhcpIp[0], dhcpIp[1], dhcpIp[2], SERVO_STATIC_HOST_OCTET);
+
+  // Step 2: Lock static host .202 on that active subnet
+  if (dhcpIp != fixedIp) {
+    Serial.printf("Locking static IP %s (gw %s)...\n",
+                  fixedIp.toString().c_str(), gw.toString().c_str());
+    WiFi.disconnect(false);
+    delay(150);
+    if (WiFi.config(fixedIp, gw, mask, dns, IPAddress(8, 8, 8, 8))) {
+      if (!waitWifiConnected(8000)) {
+        Serial.println("Static IP timeout; falling back to DHCP...");
+        WiFi.disconnect(false);
+        WiFi.config(IPAddress((uint32_t)0), IPAddress((uint32_t)0), IPAddress((uint32_t)0));
+        waitWifiConnected(12000);
+      }
+    }
+  }
 
   if (WiFi.status() == WL_CONNECTED) {
-    Serial.print("WiFi connected! Static IP: ");
+    Serial.print("WiFi connected! Servo IP: ");
     Serial.println(WiFi.localIP());
-    lastActivityMs = millis() - IDLE_AFTER_COMMAND_MS; // Start blinking & idle animations
-  } else {
-    Serial.println("Initial WiFi connection timed out; will keep retrying in loop().");
+    lastActivityMs = millis() - IDLE_AFTER_COMMAND_MS; // Start normal blinking eyes
+  }
+}
+
+void sendServoBeacon(const IPAddress &target, uint16_t port) {
+  if (WiFi.status() != WL_CONNECTED) {
+    return;
+  }
+  discoveryUdp.beginPacket(target, port);
+  discoveryUdp.printf("CLUNY_SERVO %s\n", WiFi.localIP().toString().c_str());
+  discoveryUdp.endPacket();
+}
+
+void pollDiscoveryUdp() {
+  int pktSize = discoveryUdp.parsePacket();
+  while (pktSize > 0) {
+    char buf[96];
+    int len = discoveryUdp.read(buf, sizeof(buf) - 1);
+    if (len > 0) {
+      buf[len] = '\0';
+      String msg(buf);
+      msg.trim();
+      if (msg.startsWith("DISCOVER_CLUNY")) {
+        sendServoBeacon(discoveryUdp.remoteIP(), DISCOVERY_UDP_PORT);
+      } else if (msg.startsWith("CLUNY_SERVER ")) {
+        int sp1 = msg.indexOf(' ');
+        int sp2 = msg.indexOf(' ', sp1 + 1);
+        String ipStr = (sp2 > sp1) ? msg.substring(sp1 + 1, sp2) : msg.substring(sp1 + 1);
+        IPAddress parsed;
+        if (parsed.fromString(ipStr)) {
+          discoveredLaptopIp = parsed;
+          if (sp2 > sp1) {
+            int p = msg.substring(sp2 + 1).toInt();
+            if (p > 0 && p <= 65535) {
+              discoveredLaptopPort = (uint16_t)p;
+            }
+          }
+          hasLaptopServer = true;
+        }
+      }
+    }
+    pktSize = discoveryUdp.parsePacket();
+  }
+
+  unsigned long now = millis();
+  if (now - lastBeaconMs >= 2000) {
+    lastBeaconMs = now;
+    IPAddress bcast = WiFi.localIP();
+    bcast[3] = 255;
+    sendServoBeacon(bcast, DISCOVERY_UDP_PORT);
   }
 }
 
 void maintainLaptopConnection() {
-  if (WiFi.status() != WL_CONNECTED) {
+  if (WiFi.status() != WL_CONNECTED || !hasLaptopServer) {
     return;
   }
 
@@ -624,13 +744,13 @@ void maintainLaptopConnection() {
     unsigned long now = millis();
     if (now - lastLaptopRetryMs >= 2500) {
       lastLaptopRetryMs = now;
-      if (laptopClient.connect(LAPTOP_SERVER_IP, LAPTOP_SERVER_PORT, 250)) {
+      if (laptopClient.connect(discoveredLaptopIp, discoveredLaptopPort, 250)) {
         laptopClient.setNoDelay(true);
         laptopClient.printf("HELLO ESP32_SERVO %s %.1f\n",
                             WiFi.localIP().toString().c_str(),
                             currentAngleDeg);
         Serial.printf("Connected to laptop server %s:%u\n",
-                      LAPTOP_SERVER_IP, LAPTOP_SERVER_PORT);
+                      discoveredLaptopIp.toString().c_str(), discoveredLaptopPort);
       }
     }
     return;
@@ -652,6 +772,10 @@ void maintainLaptopConnection() {
 void pollUdpCommands() {
   int packetSize = udpServer.parsePacket();
   while (packetSize > 0) {
+    if (!hasLaptopServer) {
+      discoveredLaptopIp = udpServer.remoteIP();
+      hasLaptopServer = true;
+    }
     char buf[96];
     int len = udpServer.read(buf, sizeof(buf) - 1);
     if (len > 0) {
@@ -715,15 +839,17 @@ void setup() {
                 OLED2_SDA_PIN, OLED2_SCL_PIN, OLED2_ADDR);
 #endif
 
-  connectWifiWithStaticIp();
+  connectWifiAutoStaticIp();
 
   if (MDNS.begin("esp32-servo")) {
     Serial.println("mDNS ready: http://esp32-servo.local");
   }
 
   udpServer.begin(SERVO_UDP_PORT);
+  discoveryUdp.begin(DISCOVERY_UDP_PORT);
   setupHttpEndpoints();
-  Serial.printf("UDP listening on %u | HTTP listening on 80\n", SERVO_UDP_PORT);
+  Serial.printf("UDP listening on %u (discovery %u) | HTTP listening on 80\n",
+                SERVO_UDP_PORT, DISCOVERY_UDP_PORT);
 }
 
 void loop() {
@@ -731,14 +857,13 @@ void loop() {
     unsigned long now = millis();
     if (now - lastWifiRetryMs >= 5000) {
       lastWifiRetryMs = now;
-      Serial.println("WiFi disconnected, reconnecting with static IP...");
-      WiFi.disconnect();
-      WiFi.config(SERVO_STATIC_IP, WIFI_GATEWAY, WIFI_SUBNET, WIFI_DNS1, WIFI_DNS2);
-      WiFi.begin(WIFI_SSID, WIFI_PASS);
+      Serial.println("WiFi disconnected, reconnecting...");
+      connectWifiAutoStaticIp();
     }
   } else {
     httpServer.handleClient();
     pollUdpCommands();
+    pollDiscoveryUdp();
     maintainLaptopConnection();
   }
 
