@@ -9,29 +9,88 @@
 #include <math.h>
 
 // ---------------------------------------------------------------------------
-// OLED Display Configuration (1.3-inch I2C 128x64: SDA=GPIO21, SCL=GPIO22)
+// Dual 1.3-inch OLED Display Configuration (each OLED = one eye, address 0x3C)
 // ---------------------------------------------------------------------------
+// OLED 1 (Left Eye)  -> Wire  (Hardware I2C 0): SDA=GPIO 21, SCL/SCK=GPIO 22
+// OLED 2 (Right Eye) -> Wire1 (Hardware I2C 1): SDA=GPIO 25, SCL/SCK=GPIO 26
 // Set to 1 for 1.3" SH1106 OLED (most common), or 0 for SSD1306
 #define OLED_DRIVER_SH1106 1
-// Set to 0 for 1 OLED showing both eyes; set to 1 when you add a 2nd OLED (0x3D)
-#define DUAL_OLED_MODE 0
+// Set to 1 for two 1.3" OLEDs (one eye per OLED); 0 for single OLED (both eyes)
+#define DUAL_OLED_MODE 1
 // Set to 1 if eye left/right direction looks mirrored relative to servo turn
 #define EYE_INVERT_X 0
 
-constexpr int OLED_SDA_PIN = 21;
-constexpr int OLED_SCL_PIN = 22;
-constexpr uint8_t OLED_ADDR_LEFT = 0x3C;
-constexpr uint8_t OLED_ADDR_RIGHT = 0x3D;
+constexpr int OLED1_SDA_PIN = 21;
+constexpr int OLED1_SCL_PIN = 22;
+constexpr uint8_t OLED1_ADDR = 0x3C;
+
+constexpr int OLED2_SDA_PIN = 25;
+constexpr int OLED2_SCL_PIN = 26;
+constexpr uint8_t OLED2_ADDR = 0x3C;
 
 #if OLED_DRIVER_SH1106
-using OledDisplay = U8G2_SH1106_128X64_NONAME_F_HW_I2C;
+using OledLeftDisplay = U8G2_SH1106_128X64_NONAME_F_HW_I2C;
 #else
-using OledDisplay = U8G2_SSD1306_128X64_NONAME_F_HW_I2C;
+using OledLeftDisplay = U8G2_SSD1306_128X64_NONAME_F_HW_I2C;
 #endif
 
-OledDisplay oledLeft(U8G2_R0, U8X8_PIN_NONE);
+OledLeftDisplay oledLeft(U8G2_R0, U8X8_PIN_NONE);
+
+enum EyeMood : uint8_t {
+  MOOD_CLOSED = 0,
+  MOOD_TRACKING,
+  MOOD_IDLE,
+  MOOD_HAPPY,
+  MOOD_LOVE,
+  MOOD_SAD,
+  MOOD_WINK,
+  MOOD_SURPRISED,
+  MOOD_ANGRY,
+};
+
 #if DUAL_OLED_MODE
-OledDisplay oledRight(U8G2_R0, U8X8_PIN_NONE);
+extern "C" uint8_t u8x8_byte_esp32_wire1(
+    u8x8_t *u8x8, uint8_t msg, uint8_t arg_int, void *arg_ptr) {
+  switch (msg) {
+    case U8X8_MSG_BYTE_SEND:
+      Wire1.write((uint8_t *)arg_ptr, (int)arg_int);
+      break;
+    case U8X8_MSG_BYTE_INIT:
+      if (u8x8->bus_clock == 0) {
+        u8x8->bus_clock = u8x8->display_info->i2c_bus_clock_100kHz * 100000UL;
+      }
+      Wire1.begin(OLED2_SDA_PIN, OLED2_SCL_PIN, u8x8->bus_clock);
+      break;
+    case U8X8_MSG_BYTE_SET_DC:
+      break;
+    case U8X8_MSG_BYTE_START_TRANSFER:
+      Wire1.setClock(u8x8->bus_clock);
+      Wire1.beginTransmission(u8x8_GetI2CAddress(u8x8) >> 1);
+      break;
+    case U8X8_MSG_BYTE_END_TRANSFER:
+      Wire1.endTransmission();
+      break;
+    default:
+      return 0;
+  }
+  return 1;
+}
+
+class OledRightWire1 : public U8G2 {
+ public:
+  explicit OledRightWire1(const u8g2_cb_t *rotation) : U8G2() {
+#if OLED_DRIVER_SH1106
+    u8g2_Setup_sh1106_i2c_128x64_noname_f(
+        &u8g2, rotation, u8x8_byte_esp32_wire1, u8x8_gpio_and_delay_arduino);
+#else
+    u8g2_Setup_ssd1306_i2c_128x64_noname_f(
+        &u8g2, rotation, u8x8_byte_esp32_wire1, u8x8_gpio_and_delay_arduino);
+#endif
+    u8x8_SetPin_HW_I2C(getU8x8(), U8X8_PIN_NONE);
+  }
+};
+
+OledRightWire1 oledRight(U8G2_R0);
 #endif
 
 // ---------------------------------------------------------------------------
@@ -79,18 +138,6 @@ constexpr uint32_t MOOD_DURATION_MS = 4500;
 #if !defined(ESP_ARDUINO_VERSION_MAJOR) || ESP_ARDUINO_VERSION_MAJOR < 3
 constexpr uint8_t SERVO_LEDC_CHANNEL = 0;
 #endif
-
-enum EyeMood : uint8_t {
-  MOOD_CLOSED = 0,
-  MOOD_TRACKING,
-  MOOD_IDLE,
-  MOOD_HAPPY,
-  MOOD_LOVE,
-  MOOD_SAD,
-  MOOD_WINK,
-  MOOD_SURPRISED,
-  MOOD_ANGRY,
-};
 
 WebServer httpServer(80);
 WiFiUDP udpServer;
@@ -526,13 +573,13 @@ void updateAndDrawEyes() {
 }
 
 void initOleds() {
-  Wire.begin(OLED_SDA_PIN, OLED_SCL_PIN);
-  Wire.setClock(400000);
-
-  oledLeft.setI2CAddress(OLED_ADDR_LEFT * 2);
+  Wire.begin(OLED1_SDA_PIN, OLED1_SCL_PIN, 400000);
+  oledLeft.setI2CAddress(OLED1_ADDR * 2);
   oledLeft.begin();
+
 #if DUAL_OLED_MODE
-  oledRight.setI2CAddress(OLED_ADDR_RIGHT * 2);
+  Wire1.begin(OLED2_SDA_PIN, OLED2_SCL_PIN, 400000);
+  oledRight.setI2CAddress(OLED2_ADDR * 2);
   oledRight.begin();
 #endif
 
@@ -661,8 +708,12 @@ void setup() {
   Serial.printf("Servo centered at %.1f deg on GPIO %u\n", SERVO_CENTER_DEG, SERVO_PIN);
 
   initOleds();
-  Serial.printf("OLED initialized on SDA=%d SCL=%d (SH1106=%d, DUAL=%d)\n",
-                OLED_SDA_PIN, OLED_SCL_PIN, OLED_DRIVER_SH1106, DUAL_OLED_MODE);
+  Serial.printf("OLED1 (Left Eye)  -> SDA=%d SCL=%d addr=0x%02X\n",
+                OLED1_SDA_PIN, OLED1_SCL_PIN, OLED1_ADDR);
+#if DUAL_OLED_MODE
+  Serial.printf("OLED2 (Right Eye) -> SDA=%d SCL=%d addr=0x%02X\n",
+                OLED2_SDA_PIN, OLED2_SCL_PIN, OLED2_ADDR);
+#endif
 
   connectWifiWithStaticIp();
 
